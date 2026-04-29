@@ -2,6 +2,7 @@ from model import FasterRCNNVGG16
 import numpy as np
 import random
 import copy
+from .gradient_processor import GradientProcessor
 
 
 class FederatedServer(object):
@@ -24,6 +25,10 @@ class FederatedServer(object):
 
         # Private variables for momentum
         self._v = None
+        
+        # Gradient processor for anomaly detection
+        self.gradient_processor = GradientProcessor(n_components=getattr(config, 'gradient_proj_dim', 100))
+        self._local_states_buffer = []  # Buffer for storing local states in a communication round
 
     def get_participant_indices(self):
         if not self.config.benign and self.config.alpha is not None:
@@ -53,6 +58,9 @@ class FederatedServer(object):
     def receive(self, local_state_dict, n_k):
         # Deep copy the model weights due to the pass-by-reference problem
         _local_state_dict = copy.deepcopy(local_state_dict)
+        
+        # Store local state for gradient processing
+        self._local_states_buffer.append((_local_state_dict, n_k))
 
         if self._global_state_dict is None:
             # Case 1: The first time receiving model weights in a communication round
@@ -68,10 +76,15 @@ class FederatedServer(object):
         self._N += n_k
 
     def aggregate(self):
+        # Process gradients before aggregation
+        processed_data = self.process_gradients()
+        
         if self.config.optimizer == 'sgd':
             self._aggregate_sgd()
         elif self.config.optimizer == 'momentum':
             self._aggregate_momentum()
+            
+        return processed_data
 
     def _aggregate_sgd(self):
         # Normalize the model weights by the total number of examples to complete the weighted averaging
@@ -109,3 +122,35 @@ class FederatedServer(object):
         self._global_state_dict = None
         self._v = None
         self._N = 0
+        self._local_states_buffer = []
+    
+    def process_gradients(self):
+        """
+        处理梯度并返回异常检测所需数据
+        
+        返回结构：
+        {
+            "backbone": {
+                "norms": [...],      # 幅值特征（检测 BBox 攻击）
+                "sim_matrix": [...]  # 方向相似度（检测 Class/Objn 攻击）
+            },
+            "cls_head": {...},
+            "reg_head": {...}
+        }
+        
+        Returns:
+            processed_data: 处理后的梯度数据，用于异常检测
+        """
+        if len(self._local_states_buffer) == 0:
+            return None
+            
+        # 提取所有客户端的本地状态
+        local_states = [state_dict for state_dict, _ in self._local_states_buffer]
+        
+        # 获取全局模型参数
+        global_state = self.global_model.state_dict()
+        
+        # 处理梯度
+        processed_data = self.gradient_processor.process_gradients(global_state, local_states)
+        
+        return processed_data

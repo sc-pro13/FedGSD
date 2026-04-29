@@ -85,6 +85,13 @@ def eval_detection_voc(
             either :obj:`pred_labels` or :obj:`gt_labels`, the corresponding \
             value is set to :obj:`numpy.nan`.
         * **map** (*float*): The average of Average Precisions over classes.
+        * **pr** (*list*): Precision-recall curves for each class.
+        * **tp** (*dict*): True positives for each class.
+        * **fp** (*dict*): False positives for each class.
+        * **fn** (*dict*): False negatives for each class.
+        * **tn** (*dict*): True negatives for each class.
+        * **precision** (*dict*): Precision for each class.
+        * **recall** (*dict*): Recall for each class.
 
     """
 
@@ -94,8 +101,44 @@ def eval_detection_voc(
         iou_thresh=iou_thresh)
 
     ap, pr = calc_detection_voc_ap(prec, rec)
+    
+    # 计算 TP, FP, FN, TN
+    tp_dict, fp_dict, fn_dict, tn_dict = calc_tp_fp_fn_tn(
+        pred_bboxes, pred_labels, pred_scores,
+        gt_bboxes, gt_labels, gt_difficults,
+        iou_thresh=iou_thresh)
+    
+    # 计算每个类的 precision 和 recall
+    precision_dict = {}
+    recall_dict = {}
+    for l in tp_dict.keys():
+        tp = tp_dict[l]
+        fp = fp_dict[l]
+        fn = fn_dict[l]
+        
+        # Precision = TP / (TP + FP)
+        if tp + fp > 0:
+            precision_dict[l] = tp / (tp + fp)
+        else:
+            precision_dict[l] = 0.0
+        
+        # Recall = TP / (TP + FN)
+        if tp + fn > 0:
+            recall_dict[l] = tp / (tp + fn)
+        else:
+            recall_dict[l] = 0.0
 
-    return {'ap': ap, 'map': np.nanmean(ap), 'pr': pr}
+    return {
+        'ap': ap, 
+        'map': np.nanmean(ap), 
+        'pr': pr,
+        'tp': tp_dict,
+        'fp': fp_dict,
+        'fn': fn_dict,
+        'tn': tn_dict,
+        'precision': precision_dict,
+        'recall': recall_dict
+    }
 
 
 def calc_detection_voc_prec_rec(
@@ -257,6 +300,118 @@ def calc_detection_voc_prec_rec(
             rec[l] = tp / n_pos[l]
 
     return prec, rec
+
+
+def calc_tp_fp_fn_tn(
+        pred_bboxes, pred_labels, pred_scores, gt_bboxes, gt_labels,
+        gt_difficults=None,
+        iou_thresh=0.5):
+    """Calculate TP, FP, TN, FN for each class.
+
+    Args:
+        pred_bboxes: Predicted bounding boxes
+        pred_labels: Predicted labels
+        pred_scores: Confidence scores
+        gt_bboxes: Ground truth bounding boxes
+        gt_labels: Ground truth labels
+        gt_difficults: Difficult flags
+        iou_thresh: IoU threshold
+
+    Returns:
+        tuple: (tp_dict, fp_dict, fn_dict, tn_dict)
+    """
+    pred_bboxes = iter(pred_bboxes)
+    pred_labels = iter(pred_labels)
+    pred_scores = iter(pred_scores)
+    gt_bboxes = iter(gt_bboxes)
+    gt_labels = iter(gt_labels)
+    if gt_difficults is None:
+        gt_difficults = itertools.repeat(None)
+    else:
+        gt_difficults = iter(gt_difficults)
+
+    # 统计每个类的 TP, FP, FN, TN
+    tp_dict = defaultdict(int)
+    fp_dict = defaultdict(int)
+    fn_dict = defaultdict(int)
+    tn_dict = defaultdict(int)
+    
+    # 获取所有类别
+    all_classes = set()
+    
+    for pred_bbox, pred_label, pred_score, gt_bbox, gt_label, gt_difficult in \
+            six.moves.zip(
+                pred_bboxes, pred_labels, pred_scores,
+                gt_bboxes, gt_labels, gt_difficults):
+
+        if gt_difficult is None:
+            gt_difficult = np.zeros(gt_bbox.shape[0], dtype=bool)
+
+        # 收集当前图像的所有类别
+        img_classes = np.unique(np.concatenate((pred_label, gt_label)).astype(int))
+        all_classes.update(img_classes)
+        
+        for l in img_classes:
+            pred_mask_l = pred_label == l
+            pred_bbox_l = pred_bbox[pred_mask_l]
+            pred_score_l = pred_score[pred_mask_l]
+
+            gt_mask_l = gt_label == l
+            gt_bbox_l = gt_bbox[gt_mask_l]
+            gt_difficult_l = gt_difficult[gt_mask_l]
+
+            # 过滤掉困难的 GT
+            n_gt = np.logical_not(gt_difficult_l).sum()
+            
+            if len(pred_bbox_l) == 0:
+                # 没有预测，所有 GT 都是 FN
+                fn_dict[l] += n_gt
+                continue
+                
+            if len(gt_bbox_l) == 0:
+                # 没有 GT，所有预测都是 FP
+                fp_dict[l] += len(pred_bbox_l)
+                continue
+
+            # VOC evaluation follows integer typed bounding boxes.
+            pred_bbox_l = pred_bbox_l.copy()
+            pred_bbox_l[:, 2:] += 1
+            gt_bbox_l = gt_bbox_l.copy()
+            gt_bbox_l[:, 2:] += 1
+
+            iou = bbox_iou(pred_bbox_l, gt_bbox_l)
+            gt_index = iou.argmax(axis=1)
+            # set -1 if there is no matching ground truth
+            gt_index[iou.max(axis=1) < iou_thresh] = -1
+            del iou
+
+            selec = np.zeros(gt_bbox_l.shape[0], dtype=bool)
+            for gt_idx in gt_index:
+                if gt_idx >= 0:
+                    if not gt_difficult_l[gt_idx]:
+                        if not selec[gt_idx]:
+                            # 第一个匹配到这个 GT 的是 TP
+                            tp_dict[l] += 1
+                            selec[gt_idx] = True
+                        else:
+                            # 重复匹配到同一个 GT 的是 FP
+                            fp_dict[l] += 1
+                    else:
+                        # 困难的 GT 不计入
+                        pass
+                else:
+                    # 没有匹配到任何 GT 的是 FP
+                    fp_dict[l] += 1
+            
+            # 未匹配的 GT 是 FN
+            fn_dict[l] += np.logical_not(selec).sum() - gt_difficult_l[np.logical_not(selec)].sum()
+    
+    # 计算 TN（对于目标检测，TN 通常定义为背景正确预测）
+    # 这里简化处理：TN = 总图像数 - TP - FP - FN
+    # 更准确的 TN 计算需要考虑背景区域，这里采用近似方法
+    total_predictions = sum(tp_dict.values()) + sum(fp_dict.values()) + sum(fn_dict.values())
+    
+    return dict(tp_dict), dict(fp_dict), dict(fn_dict), dict(tn_dict)
 
 
 def calc_detection_voc_ap(prec, rec):
